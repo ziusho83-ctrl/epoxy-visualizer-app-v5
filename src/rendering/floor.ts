@@ -1,3 +1,4 @@
+import { shadowLayer } from './shadows'
 /** One deterministic, bounded-resolution compositor for every screen and export. */
 export type Point = { x: number; y: number }
 export type FloorOptions = {
@@ -111,32 +112,52 @@ function texture(w: number, h: number, top: number, bottom: number, options: Flo
   return canvas
 }
 
-/** Low-frequency monochrome illumination: old grout/color is not painted through. */
-function lighting(photo: HTMLCanvasElement) {
-  const size = 48
-  const { canvas, ctx } = canvas2d(size, size)
-  ctx.drawImage(photo, 0, 0, size, size)
-  const data = ctx.getImageData(0, 0, size, size)
-  const luminance = new Float32Array(size * size)
-  for (let i = 0; i < luminance.length; i++) {
-    luminance[i] = data.data[i * 4] * 0.2126 + data.data[i * 4 + 1] * 0.7152 + data.data[i * 4 + 2] * 0.0722
-  }
-  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
-    let sum = 0, weights = 0
-    for (let dy = -4; dy <= 4; dy++) for (let dx = -4; dx <= 4; dx++) {
-      const weight = (5 - Math.abs(dx)) * (5 - Math.abs(dy))
-      const sx = Math.max(0, Math.min(size - 1, x + dx))
-      const sy = Math.max(0, Math.min(size - 1, y + dy))
-      sum += luminance[sy * size + sx] * weight
-      weights += weight
+type Lighting = { key: string; diffuse: HTMLCanvasElement; shine: HTMLCanvasElement }
+const lightingCache = new WeakMap<HTMLCanvasElement, Lighting>()
+
+function lighting(photo: HTMLCanvasElement, path: Path2D, key: string) {
+  const cached = lightingCache.get(photo)
+  if (cached?.key === key) return cached
+  const scale = Math.min(1, 960 / Math.max(photo.width, photo.height))
+  const w = Math.round(photo.width * scale), h = Math.round(photo.height * scale)
+  const {canvas, ctx} = canvas2d(w, h)
+  ctx.scale(w / photo.width, h / photo.height)
+  ctx.clip(path)
+  ctx.drawImage(photo, 0, 0)
+  const pixels = ctx.getImageData(0, 0, w, h)
+  // Estimate reflected light from the scene immediately above each floor edge.
+  // Downsample before and after projection to avoid sharp upside-down objects.
+  const sw = Math.max(1, Math.round(w/6)), sh = Math.max(1, Math.round(h/6))
+  const scene = canvas2d(sw, sh)
+  scene.ctx.imageSmoothingQuality = 'high'
+  scene.ctx.drawImage(photo, 0, 0, sw, sh)
+  const source = scene.ctx.getImageData(0, 0, sw, sh).data
+  const edges = new Int32Array(w).fill(-1)
+  for (let x = 0; x < w; x++) {
+    for (let y = 0; y < h; y++) {
+      if (pixels.data[(y*w+x)*4+3] >= 192) { edges[x] = y; break }
     }
-    const i = (y * size + x) * 4
-    const value = Math.round(192 + sum / weights * 0.245)
-    data.data[i] = data.data[i + 1] = data.data[i + 2] = value
-    data.data[i + 3] = 255
   }
-  ctx.putImageData(data, 0, 0)
-  return canvas
+  const highlights = shadowLayer(pixels.data, w, h)
+  ctx.putImageData(pixels, 0, 0)
+  const shine = scene.ctx.createImageData(sw, sh)
+  for (let y = 0; y < sh; y++) for (let x = 0; x < sw; x++) {
+    const px = Math.floor((x+.5)*w/sw), py = Math.floor((y+.5)*h/sh)
+    const edge = edges[px], distance = py-edge
+    if (edge < 0 || distance < 0) continue
+    const sy = Math.floor((edge-distance*1.25)*sh/h)
+    const index = (sy*sw+x)*4
+    const reflected = sy < 0 ? 0 : (.213*source[index]+.715*source[index+1]+.072*source[index+2])/255
+    const fade = Math.max(0, 1-distance/(h*.36))
+    const intensity = .035 + .62*highlights[py*w+px]/255 + fade*(.14+.68*reflected**2)
+    const i = (y*sw+x)*4
+    shine.data[i] = shine.data[i+1] = shine.data[i+2] = 255*intensity
+    shine.data[i+3] = 255
+  }
+  scene.ctx.putImageData(shine, 0, 0)
+  const result = {key, diffuse: canvas, shine: scene.canvas}
+  lightingCache.set(photo, result)
+  return result
 }
 
 export function renderFloor(photo: HTMLCanvasElement, options: FloorOptions) {
@@ -147,30 +168,25 @@ export function renderFloor(photo: HTMLCanvasElement, options: FloorOptions) {
   if (options.points.length < 3) return canvas
   const points = options.points.map(p => ({ x: p.x * w / 100, y: p.y * h / 100 }))
   ctx.save()
-  ctx.beginPath()
-  points.forEach((p, i) => i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y))
-  ctx.closePath()
-  ctx.clip()
+  const path = new Path2D()
+  points.forEach((p, i) => i ? path.lineTo(p.x, p.y) : path.moveTo(p.x, p.y))
+  path.closePath()
+  ctx.clip(path)
   ctx.fillStyle = options.base
   ctx.fillRect(0, 0, w, h)
   const top = Math.max(0, Math.floor(Math.min(...points.map(p => p.y))))
   const bottom = Math.min(h, Math.ceil(Math.max(...points.map(p => p.y))))
-  const depth = Math.max(1, bottom - top)
   if (options.blend !== 'None') {
     ctx.drawImage(texture(w, h, top, bottom, options), 0, 0)
   }
+  const maps = lighting(photo, path, JSON.stringify(points))
+  ctx.globalCompositeOperation = 'screen'
+  ctx.globalAlpha = options.sheen === 'gloss' ? .33 : .095
+  ctx.drawImage(maps.shine, 0, 0, w, h)
+  // Apply occlusion last so even a glossy finish stays grounded.
+  ctx.globalAlpha = 1
   ctx.globalCompositeOperation = 'multiply'
-  ctx.imageSmoothingEnabled = true
-  ctx.drawImage(lighting(photo), 0, 0, w, h)
-  ctx.globalCompositeOperation = 'source-over'
-  // A restrained clear-coat reflection, not a blanket that washes out the blend.
-  const gloss = ctx.createLinearGradient(0, top, 0, bottom)
-  const strength = options.sheen === 'gloss' ? 0.16 : 0.045
-  gloss.addColorStop(0, `rgba(255,255,255,${strength})`)
-  gloss.addColorStop(0.45, `rgba(255,255,255,${strength * 0.25})`)
-  gloss.addColorStop(1, 'rgba(255,255,255,0)')
-  ctx.fillStyle = gloss
-  ctx.fillRect(0, top, w, depth)
+  ctx.drawImage(maps.diffuse, 0, 0, w, h)
   ctx.restore()
   return canvas
 }

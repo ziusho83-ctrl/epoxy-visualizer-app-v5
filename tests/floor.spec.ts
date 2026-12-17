@@ -204,3 +204,24 @@ async function selectSetting(page: Page, label: string, value: string) {
   await page.getByLabel(label, {exact:true}).selectOption(value)
   await page.locator('.more-options > summary').click()
 }
+
+test('both sheens preserve a cast shadow and respond to window light', async ({page}) => {
+  await page.route('**/api/auto-mask', route => route.fulfill({json:{points}}))
+  await page.goto('/')
+  const room = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600"><rect width="800" height="600" fill="#999"/><ellipse cx="240" cy="420" rx="72" ry="17" fill="#444"/><rect x="540" y="390" width="190" height="190" fill="#eee"/></svg>`
+  await page.locator('input[type=file]:not([capture])').setInputFiles({name:'lighting.svg',mimeType:'image/svg+xml',buffer:Buffer.from(room)})
+  await page.getByRole('button',{name:'Looks good — choose finish'}).click()
+  await page.getByRole('button',{name:'Choose solid only',exact:true}).click()
+  const readings = []
+  for (const sheen of ['satin','gloss']) {
+    await selectSetting(page,'Clear-coat finish',sheen)
+    await expect(save(page)).toBeEnabled()
+    const image = await pixels(page)
+    const green = (x:number,y:number) => image.data[4*(y*image.width+x)+1]
+    const lit = green(630,480), neutral = green(390,420)
+    expect(green(240,420)).toBeLessThan(neutral*.8)
+    expect(lit).toBeGreaterThan(neutral+10)
+    readings.push(lit)
+  }
+  expect(readings[1]).toBeGreaterThan(readings[0]+4)
+})
